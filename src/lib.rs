@@ -29,6 +29,7 @@ use rns_net::{DestHash, RnsNode};
 
 pub const APP_NAME: &str = "rns_socks";
 pub const APP_ASPECT: &str = "proxy";
+const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Shared path discovery helpers

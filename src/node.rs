@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use rns_net::common::destination::AnnouncedIdentity;
 use rns_net::{
-    Callbacks, DestHash, LinkId, PacketHash, RnsNode, SharedClientConfig, TeardownReason,
+    Callbacks, DestHash, IdentityHash, LinkId, PacketHash, RnsNode, SharedClientConfig,
+    TeardownReason,
 };
 use tokio::sync::mpsc;
 
@@ -41,6 +42,10 @@ pub enum ProxyEvent {
     LinkClosed {
         link_id: LinkId,
         reason: Option<TeardownReason>,
+    },
+    RemoteIdentified {
+        link_id: LinkId,
+        identity_hash: IdentityHash,
     },
     LinkData {
         link_id: LinkId,
@@ -80,6 +85,18 @@ impl Callbacks for ProxyCallbacks {
 
     fn on_link_closed(&mut self, link_id: LinkId, reason: Option<TeardownReason>) {
         let _ = self.tx.send(ProxyEvent::LinkClosed { link_id, reason });
+    }
+
+    fn on_remote_identified(
+        &mut self,
+        link_id: LinkId,
+        identity_hash: IdentityHash,
+        _public_key: [u8; 64],
+    ) {
+        let _ = self.tx.send(ProxyEvent::RemoteIdentified {
+            link_id,
+            identity_hash,
+        });
     }
 
     fn on_link_data(&mut self, link_id: LinkId, _context: u8, data: Vec<u8>) {

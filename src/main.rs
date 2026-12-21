@@ -7,7 +7,7 @@ use clap::Parser;
 use rns_proxy::cli::{Cli, Commands};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
 
     // Init logging
@@ -17,14 +17,24 @@ async fn main() {
         .init();
 
     match cli.command {
-        Commands::Server { identity_file } => {
-            rns_proxy::server::run_server(identity_file.as_deref()).await;
+        Commands::Server {
+            identity_file,
+            allowed_identities,
+        } => {
+            rns_proxy::server::run_server(identity_file.as_deref(), allowed_identities).await;
         }
         Commands::Client {
             destination,
             listen,
+            identity_file,
         } => {
-            rns_proxy::client::run_client(&destination, &listen).await;
+            let identity = rns_proxy::client::client_identity(identity_file.as_deref())?;
+            rns_proxy::client::run_client(&destination, &listen, identity).await;
+        }
+        Commands::ClientIdentity { identity_file } => {
+            let identity = rns_proxy::client::client_identity(identity_file.as_deref())?;
+            println!("{}", hex::encode(identity.hash()));
         }
     }
+    Ok(())
 }

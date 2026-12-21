@@ -12,7 +12,7 @@ use clap::Parser;
 use rns_proxy::cli::{Cli, Commands};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     let cli = Cli::parse_from(
         ["rns-proxy".to_string(), "client".to_string()]
             .into_iter()
@@ -28,14 +28,17 @@ async fn main() {
         Commands::Client {
             destination,
             listen,
+            identity_file,
         } => {
             eprintln!("Starting RNS SOCKS5 proxy client...");
             eprintln!("  Destination: {}", destination);
             eprintln!("  SOCKS5: {}", listen);
             eprintln!("Make sure rnsd is running (pip install rns && rnsd)");
             eprintln!();
-            rns_proxy::client::run_client(&destination, &listen).await;
+            let identity = rns_proxy::client::client_identity(identity_file.as_deref())?;
+            rns_proxy::client::run_client(&destination, &listen, identity).await;
         }
         _ => unreachable!(),
     }
+    Ok(())
 }

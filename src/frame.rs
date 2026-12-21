@@ -29,6 +29,8 @@ pub enum FrameType {
     Data = 0x04,
     /// Either side closes the session
     Close = 0x05,
+    /// Server accepted the link's RNS Identity (session 0, empty payload).
+    AuthOk = 0x06,
 }
 
 impl FrameType {
@@ -39,6 +41,7 @@ impl FrameType {
             0x03 => Some(Self::ConnectErr),
             0x04 => Some(Self::Data),
             0x05 => Some(Self::Close),
+            0x06 => Some(Self::AuthOk),
             _ => None,
         }
     }
@@ -52,6 +55,7 @@ impl fmt::Display for FrameType {
             Self::ConnectErr => write!(f, "CONN_ERR"),
             Self::Data => write!(f, "DATA"),
             Self::Close => write!(f, "CLOSE"),
+            Self::AuthOk => write!(f, "AUTH_OK"),
         }
     }
 }

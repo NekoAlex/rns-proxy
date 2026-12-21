@@ -4,7 +4,7 @@
 //!
 //! The client:
 //! 1. Starts an RNS node, waits for a path to the server destination.
-//! 2. Creates an RNS link to the server.
+//! 2. Establishes a link and waits for the server to accept the client's Identity.
 //! 3. Listens on a local TCP port for SOCKS5 connections.
 //! 4. For each SOCKS5 CONNECT, sends a CONNECT frame through the mux and
 //!    relays data bidirectionally.
@@ -12,25 +12,60 @@
 //!
 //! SOCKS5 protocol handling is delegated to `fast-socks5`.
 
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use fast_socks5::server::Socks5ServerProtocol;
 use fast_socks5::{ReplyError, Socks5Command};
 use log::{debug, error, info, warn};
-use rns_net::{LinkId, RnsNode};
+use rns_crypto::identity::Identity;
+use rns_net::{storage, LinkId, RnsNode};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Notify};
 
 use crate::mux::MuxHandle;
 use crate::{
     create_node, encode_connect_payload, ensure_path, recall_sig_pub, relay_bidirectional,
-    relay_udp_client, Frame, FrameType, ProxyEvent,
+    relay_udp_client, Frame, FrameType, ProxyEvent, AUTH_TIMEOUT,
 };
 
+/// Keep the client Identity separate from the server's destination key.
+pub fn client_identity(path: Option<&Path>) -> io::Result<Identity> {
+    let path = match path {
+        Some(path) => path.to_owned(),
+        None => {
+            let home = std::env::var_os("HOME")
+                .ok_or_else(|| io::Error::other("Set HOME or provide --identity-file"))?;
+            PathBuf::from(home).join(".reticulum/rns_proxy_client_identity")
+        }
+    };
+    if path.try_exists()? {
+        return storage::load_identity(&path);
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let identity = Identity::new(&mut rns_crypto::OsRng);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&path)?
+        .write_all(&identity.get_private_key().expect("new private identity"))?;
+    Ok(identity)
+}
+
 /// Run the SOCKS5 client.
-pub async fn run_client(server_hex: &str, listen_addr: &str) {
+pub async fn run_client(server_hex: &str, listen_addr: &str, identity: Identity) {
     let server_dest_hash: [u8; 16] = match hex::decode(server_hex) {
         Ok(v) if v.len() == 16 => {
             let mut arr = [0u8; 16];
@@ -57,9 +92,19 @@ pub async fn run_client(server_hex: &str, listen_addr: &str) {
     info!("Looking for route to {}...", server_hex);
     let sig_pub_bytes = wait_for_path(&node, &server_dest_hash).await;
 
-    if !establish_link(&node, &mux, &server_dest_hash, sig_pub_bytes, &mut rx).await {
+    info!("Client identity: {}", hex::encode(identity.hash()));
+    let Some(active_link) = establish_link(
+        &node,
+        &mux,
+        &server_dest_hash,
+        sig_pub_bytes,
+        &identity,
+        &mut rx,
+    )
+    .await
+    else {
         return;
-    }
+    };
 
     // Start SOCKS5 listener
     let listener = match TcpListener::bind(listen_addr).await {
@@ -83,6 +128,8 @@ pub async fn run_client(server_hex: &str, listen_addr: &str) {
             mux_dispatch,
             node_reconn,
             server_dest_hash,
+            identity,
+            active_link,
             rx,
             reconnect_notify_clone,
         )
@@ -123,22 +170,21 @@ pub async fn run_client(server_hex: &str, listen_addr: &str) {
     }
 }
 
-/// Establish an RNS link, waiting for the LinkEstablished event.
-///
-/// On success, sets the link id on the mux and returns `true`.
+/// The mux stays disconnected until this specific link has been authorized.
 async fn establish_link(
     node: &RnsNode,
     mux: &MuxHandle,
     dest_hash: &[u8; 16],
     sig_pub_bytes: [u8; 32],
+    identity: &Identity,
     rx: &mut mpsc::UnboundedReceiver<ProxyEvent>,
-) -> bool {
+) -> Option<LinkId> {
     info!("Establishing link...");
     let link_id = match node.create_link(*dest_hash, sig_pub_bytes) {
         Ok(id) => LinkId::from(id),
         Err(e) => {
             error!("Failed to create link: {:?}", e);
-            return false;
+            return None;
         }
     };
 
@@ -147,7 +193,7 @@ async fn establish_link(
             Some(e) => e,
             None => {
                 error!("Event channel closed");
-                return false;
+                return None;
             }
         };
 
@@ -159,8 +205,7 @@ async fn establish_link(
             } => {
                 if lid == link_id && is_initiator {
                     info!("RNS link established (rtt={:.1}ms)", rtt * 1000.0);
-                    mux.set_link_id(link_id);
-                    return true;
+                    break;
                 }
             }
             ProxyEvent::LinkClosed {
@@ -169,12 +214,40 @@ async fn establish_link(
             } => {
                 if lid == link_id {
                     error!("Link closed during setup: {:?}", reason);
-                    return false;
+                    return None;
                 }
             }
             _ => {}
         }
     }
+
+    let key = identity.get_private_key().expect("client private identity");
+    if let Err(e) = node.identify_on_link(link_id.0, key) {
+        error!("Failed to identify on link {}: {:?}", link_id, e);
+        let _ = node.teardown_link(link_id.0);
+        return None;
+    }
+
+    let accepted = tokio::time::timeout(AUTH_TIMEOUT, async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                ProxyEvent::LinkData { link_id: id, data } if id == link_id => {
+                    return data == Frame::new(FrameType::AuthOk, 0, Vec::new()).encode();
+                }
+                ProxyEvent::LinkClosed { link_id: id, .. } if id == link_id => return false,
+                _ => {}
+            }
+        }
+        false
+    })
+    .await;
+    if !matches!(accepted, Ok(true)) {
+        error!("Server did not authorize link {}", link_id);
+        let _ = node.teardown_link(link_id.0);
+        return None;
+    }
+    mux.set_link_id(link_id);
+    Some(link_id)
 }
 
 /// Event dispatch loop with automatic reconnection.
@@ -185,6 +258,8 @@ async fn dispatch_and_reconnect(
     mux: MuxHandle,
     node: Arc<RnsNode>,
     dest_hash: [u8; 16],
+    identity: Identity,
+    mut active_link: LinkId,
     mut rx: mpsc::UnboundedReceiver<ProxyEvent>,
     reconnect_notify: Arc<Notify>,
 ) {
@@ -200,12 +275,12 @@ async fn dispatch_and_reconnect(
             };
 
             match event {
-                ProxyEvent::LinkData { data, .. } => {
+                ProxyEvent::LinkData { link_id, data } if link_id == active_link => {
                     for frame in mux.receive_data(&data) {
                         mux.dispatch(frame);
                     }
                 }
-                ProxyEvent::LinkClosed { link_id, reason } => {
+                ProxyEvent::LinkClosed { link_id, reason } if link_id == active_link => {
                     warn!("Connection lost (link={}, reason={:?})", link_id, reason);
                     mux.reset();
                     break; // Exit dispatch loop to reconnect
@@ -239,7 +314,10 @@ async fn dispatch_and_reconnect(
                 }
             };
 
-            if establish_link(&node, &mux, &dest_hash, sig_pub_bytes, &mut rx).await {
+            if let Some(link_id) =
+                establish_link(&node, &mux, &dest_hash, sig_pub_bytes, &identity, &mut rx).await
+            {
+                active_link = link_id;
                 info!("Reconnected successfully");
                 reconnect_notify.notify_one();
                 break; // Back to dispatch phase

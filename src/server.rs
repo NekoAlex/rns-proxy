@@ -5,12 +5,13 @@
 //! The server:
 //! 1. Creates an RNS identity and registers a link destination.
 //! 2. Periodically announces itself.
-//! 3. On each incoming link, creates a `MuxHandle`.
+//! 3. Only creates a `MuxHandle` after RNS identifies an allowed client.
 //! 4. For each CONNECT frame, spawns a tokio task that opens a real TCP connection
 //!    and relays data bidirectionally.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use log::{error, info, warn};
@@ -19,11 +20,12 @@ use rns_net::storage;
 use rns_net::{Destination, IdentityHash, LinkId};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::mux::MuxHandle;
 use crate::{
     create_node, decode_connect_payload, relay_bidirectional, relay_udp_server, Frame, FrameType,
-    ProxyEvent, APP_ASPECT, APP_NAME,
+    ProxyEvent, APP_ASPECT, APP_NAME, AUTH_TIMEOUT,
 };
 
 /// Default identity filename inside the Reticulum config directory.
@@ -44,7 +46,7 @@ fn identity_file_path(override_path: Option<&str>) -> PathBuf {
 ///
 /// `identity_path` overrides the default identity file location
 /// (`~/.reticulum/rns_proxy_identity`).
-pub async fn run_server(identity_path: Option<&str>) {
+pub async fn run_server(identity_path: Option<&str>, allowed_identities: HashSet<IdentityHash>) {
     let id_path = identity_file_path(identity_path);
 
     let identity = if id_path.exists() {
@@ -102,9 +104,10 @@ pub async fn run_server(identity_path: Option<&str>) {
     }
     info!("Server ready, waiting for connections...");
 
-    // Per-link state
-    let link_muxes: Arc<Mutex<std::collections::HashMap<LinkId, MuxHandle>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    // Only the event loop owns these maps. Pending links have no sessions or frame buffers.
+    let mut pending = HashMap::<LinkId, Instant>::new();
+    let mut link_muxes = HashMap::<LinkId, MuxHandle>::new();
+    let mut expiry = tokio::time::interval(Duration::from_secs(1));
 
     // Periodic announce task
     let node_announce = Arc::clone(&node);
@@ -121,9 +124,23 @@ pub async fn run_server(identity_path: Option<&str>) {
 
     // Event loop
     loop {
-        let event = match rx.recv().await {
-            Some(e) => e,
-            None => return,
+        let event = tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+            _ = expiry.tick() => {
+                let now = Instant::now();
+                pending.retain(|link_id, deadline| {
+                    if *deadline > now {
+                        return true;
+                    }
+                    warn!("Identity timeout on link {}", link_id);
+                    let _ = node.teardown_link(link_id.0);
+                    false
+                });
+                continue;
+            }
         };
 
         match event {
@@ -136,29 +153,49 @@ pub async fn run_server(identity_path: Option<&str>) {
                     continue; // We only care about incoming links
                 }
                 info!(
-                    "New client connection (link={}, rtt={:.1}ms)",
+                    "Awaiting identity (link={}, rtt={:.1}ms)",
                     link_id,
                     rtt * 1000.0
                 );
+                pending.insert(link_id, Instant::now() + AUTH_TIMEOUT);
+            }
+
+            // rns-net emits this callback only after validating LINKIDENTIFY on this link.
+            ProxyEvent::RemoteIdentified {
+                link_id,
+                identity_hash,
+            } => {
+                let Some(deadline) = pending.remove(&link_id) else {
+                    continue;
+                };
+                if Instant::now() >= deadline || !allowed_identities.contains(&identity_hash) {
+                    warn!("Rejected identity {} on link {}", identity_hash, link_id);
+                    let _ = node.teardown_link(link_id.0);
+                    continue;
+                }
 
                 let mux = MuxHandle::new(Arc::clone(&node));
                 mux.set_link_id(link_id);
-
-                link_muxes.lock().unwrap().insert(link_id, mux);
+                mux.send(FrameType::AuthOk, 0, Vec::new()).await;
+                link_muxes.insert(link_id, mux);
+                info!("Authorized identity {} on link {}", identity_hash, link_id);
             }
 
             ProxyEvent::LinkClosed { link_id, .. } => {
                 info!("Client disconnected (link={})", link_id);
-                link_muxes.lock().unwrap().remove(&link_id);
+                pending.remove(&link_id);
+                if let Some(mux) = link_muxes.remove(&link_id) {
+                    mux.reset();
+                }
             }
 
             ProxyEvent::LinkData { link_id, data } => {
-                let mux = {
-                    let muxes = link_muxes.lock().unwrap();
-                    match muxes.get(&link_id) {
-                        Some(m) => m.clone(),
-                        None => continue,
+                let Some(mux) = link_muxes.get(&link_id) else {
+                    if pending.remove(&link_id).is_some() {
+                        warn!("Rejected data before authentication on link {}", link_id);
+                        let _ = node.teardown_link(link_id.0);
                     }
+                    continue;
                 };
 
                 for frame in mux.receive_data(&data) {
