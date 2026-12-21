@@ -5,11 +5,7 @@
 
 use std::sync::Arc;
 
-use rns_net::common::destination::AnnouncedIdentity;
-use rns_net::{
-    Callbacks, DestHash, IdentityHash, LinkId, PacketHash, RnsNode, SharedClientConfig,
-    TeardownReason,
-};
+use rns_net::{Callbacks, DestHash, IdentityHash, LinkId, RnsNode, TeardownReason};
 use tokio::sync::mpsc;
 
 // ---------------------------------------------------------------------------
@@ -22,7 +18,9 @@ use tokio::sync::mpsc;
 pub fn create_node() -> Result<(Arc<RnsNode>, mpsc::UnboundedReceiver<ProxyEvent>), String> {
     let (tx, rx) = mpsc::unbounded_channel();
     let callbacks = Box::new(ProxyCallbacks { tx });
-    let node = RnsNode::connect_shared(SharedClientConfig::default(), callbacks)
+    // The config-backed shared client persists destination stamps under
+    // ~/.reticulum/storage/stamps. A bare connect_shared sends unstamped announces.
+    let node = RnsNode::connect_shared_from_config(None, callbacks)
         .map_err(|e| format!("Failed to start RNS node: {}", e))?;
     Ok((Arc::new(node), rx))
 }
@@ -51,7 +49,6 @@ pub enum ProxyEvent {
         link_id: LinkId,
         data: Vec<u8>,
     },
-    PathUpdated,
 }
 
 /// Shared RNS callbacks that forward events via an mpsc channel.
@@ -60,15 +57,6 @@ pub struct ProxyCallbacks {
 }
 
 impl Callbacks for ProxyCallbacks {
-    fn on_announce(&mut self, _announced: AnnouncedIdentity) {}
-
-    fn on_path_updated(&mut self, _dest_hash: DestHash, _hops: u8) {
-        let _ = self.tx.send(ProxyEvent::PathUpdated);
-    }
-
-    fn on_local_delivery(&mut self, _dest_hash: DestHash, _raw: Vec<u8>, _packet_hash: PacketHash) {
-    }
-
     fn on_link_established(
         &mut self,
         link_id: LinkId,

@@ -47,7 +47,9 @@ pub async fn ensure_path(node: &RnsNode, dest_hash: &[u8; 16], timeout_secs: u32
     }
 
     info!("Requesting path...");
-    let _ = node.request_path(&dh);
+    if let Err(e) = node.request_path(&dh) {
+        log::warn!("Failed to request path: {:?}", e);
+    }
 
     for _ in 0..timeout_secs {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;

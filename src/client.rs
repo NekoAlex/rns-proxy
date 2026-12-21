@@ -509,10 +509,11 @@ async fn handle_socks5_session(
 
 /// Wait for a path to the server, then recall the identity and return sig_pub_bytes.
 async fn wait_for_path(node: &RnsNode, dest_hash: &[u8; 16]) -> [u8; 32] {
-    ensure_path(node, dest_hash, 30).await;
-
-    // Recall identity (retry until available)
     loop {
+        if !ensure_path(node, dest_hash, 30).await {
+            warn!("Path not found, requesting again...");
+            continue;
+        }
         if let Some(sig_pub) = recall_sig_pub(node, dest_hash) {
             info!("Path found, identity recalled");
             return sig_pub;

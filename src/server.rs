@@ -92,6 +92,8 @@ pub async fn run_server(identity_path: Option<&str>, allowed_identities: HashSet
         }
     };
 
+    node.set_link_request_stamps_enforced(true);
+
     // Register link destination (server accepts incoming links)
     if let Err(e) = node.register_link_destination(dest_hash, sig_prv, sig_pub, 0) {
         error!("Failed to register link destination: {:?}", e);
@@ -237,8 +239,6 @@ pub async fn run_server(identity_path: Option<&str>, allowed_identities: HashSet
                     }
                 }
             }
-
-            _ => {}
         }
     }
 }

@@ -18,9 +18,9 @@ fast-socks5 = "1.0"
 hex = "0.4"
 socket2 = "0.6"
 
-rns-net = "0.8.0"
-rns-core = "0.3.0"
-rns-crypto = "0.2.0"
+rns-net = "0.16.0"
+rns-core = "0.11.0"
+rns-crypto = "0.4.1"
 
 [dev-dependencies]
 tokio = { version = "1.44", features = ["test-util"] }
